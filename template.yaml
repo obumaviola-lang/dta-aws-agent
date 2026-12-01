@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Strands agent Lambda with IAM-authenticated Function URL - invokes Amazon
+  Bedrock Nova Lite in a single Region with least-privilege IAM permissions
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: Single-Region Lambda Event Function + IAM-auth Function URL -> Bedrock Converse
+    must:
+      - Deploy all resources in project selected Region (no cross-Region routing)
+      - Keep Function URL AuthType=AWS_IAM to prevent unauthenticated Bedrock spend
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: Foundation model ID in the deployment Region.
+  BedrockMaxTokens:
+    Type: Number
+    Default: 1024
+    MinValue: 64
+    MaxValue: 4096
+    Description: Explicit max_tokens limit passed to Bedrock Converse API.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention period in days.
+
+Resources:
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: explicit log group sets retention & enables least-privilege log ARN scoping
+        must:
+          - LogGroupName must match /aws/lambda/<fn-name> so Lambda writes here
+        mutable: free-to-tune
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-agent'
+      RetentionInDays: !Ref LogRetentionDays
+
+  AgentExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: dedicated least-privilege execution role scoped to one log group and one Bedrock model ARN
+        must:
+          - restrict bedrock:InvokeModel to exact regional foundation-model ARN (no wildcards)
+          - include aws:SourceAccount condition on Lambda trust policy
+        mutable: review-required
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: CloudWatchLogsWrite
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${AgentLogGroup.Arn}:*'
+        - PolicyName: BedrockInvokeModel
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+
+  AgentFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: AgentLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Python 3.12 Event Function reuses module-level BedrockModel across warm starts; 512MB balances cold-start CPU and cost; 60s timeout allows multi-turn tool calls
+        must:
+          - streaming=False in handler so IAM role only needs bedrock:InvokeModel
+          - explicit BEDROCK_MAX_TOKENS to avoid quota over-reservation
+        mutable: change-with-constraints
+        mutability:
+          Runtime: review-required
+          Role: must-never-change
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-agent'
+      Runtime: python3.12
+      Handler: lambda_handler.handler
+      Role: !GetAtt AgentExecutionRole.Arn
+      Code: build/package
+      MemorySize: 512
+      Timeout: 60
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          BEDROCK_REGION: !Ref AWS::Region
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_MAX_TOKENS: !Ref BedrockMaxTokens
+          LOG_LEVEL: INFO
+
+  AgentFunctionUrl:
+    Type: AWS::Lambda::Url
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: dedicated HTTPS endpoint without API Gateway overhead; AWS_IAM avoids unauthenticated public Bedrock exposure
+        must:
+          - AuthType must stay AWS_IAM unless fronted by auth/WAF/throttling
+        mutable: review-required
+    Properties:
+      TargetFunctionArn: !GetAtt AgentFunction.Arn
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+
+Outputs:
+  FunctionUrl:
+    Description: IAM-authenticated HTTPS Function URL for the Strands agent.
+    Value: !GetAtt AgentFunctionUrl.FunctionUrl
+  FunctionName:
+    Description: Deployed Lambda function name.
+    Value: !Ref AgentFunction
+  FunctionArn:
+    Description: Deployed Lambda function ARN.
+    Value: !GetAtt AgentFunction.Arn
+  ExecutionRoleArn:
+    Description: Least-privilege IAM execution role ARN.
+    Value: !GetAtt AgentExecutionRole.Arn
